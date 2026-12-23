@@ -1,0 +1,45 @@
+name: LIP Foundry Tests
+
+on:
+  pull_request:
+    paths:
+      - "integrations/lorem-ipsom-protocol/**"
+      - ".github/workflows/lip-foundry.yml"
+  push:
+    branches:
+      - main
+      - "feat/lip-512bit-xp-level-500"
+    paths:
+      - "integrations/lorem-ipsom-protocol/**"
+      - ".github/workflows/lip-foundry.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  foundry:
+    name: Build and test LIP contracts
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: integrations/lorem-ipsom-protocol/contracts
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: Install pinned Foundry toolchain
+        uses: foundry-rs/foundry-toolchain@v1
+        with:
+          version: v1.3.1
+
+      - name: Install pinned Solidity dependencies
+        run: |
+          forge install foundry-rs/forge-std@v1.9.6 --no-commit
+          forge install OpenZeppelin/openzeppelin-contracts@v5.0.2 --no-commit
+
+      - name: Build contracts
+        run: forge build --sizes
+
+      - name: Run contract tests
+        run: forge test -vvv
