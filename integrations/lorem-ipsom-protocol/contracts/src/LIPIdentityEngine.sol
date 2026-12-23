@@ -36,9 +36,13 @@ contract LIPIdentityEngine is ERC721URIStorage, Ownable2Step {
         bool enabled;
     }
 
+    // The legacy public mappings retain their original ABI and expose the LOW 256-bit limb.
+    // Use getXPState() for the complete 512-bit values.
     mapping(uint256 tokenId => uint32 level) public levelOf;
-    mapping(uint256 tokenId => uint256 xp) public experienceOf;
-    mapping(uint256 tokenId => uint256 xpRequired) public xpRequiredForNextLevel;
+    mapping(uint256 tokenId => uint256 xpLow) public experienceOf;
+    mapping(uint256 tokenId => uint256 xpRequiredLow) public xpRequiredForNextLevel;
+    mapping(uint256 tokenId => uint256 xpHigh) public experienceHighOf;
+    mapping(uint256 tokenId => uint256 xpRequiredHigh) public xpRequiredHighForNextLevel;
     mapping(uint256 tokenId => bool transformed) public isTransformed;
     mapping(uint256 tokenId => uint32 transformationCount) public transformationCount;
 
@@ -60,11 +64,34 @@ contract LIPIdentityEngine is ERC721URIStorage, Ownable2Step {
     error AbilityLevelLocked();
     error AbilityOnCooldown(uint64 readyAt);
     error InsufficientExperience(uint256 available, uint256 required);
+    error InsufficientExperience512(
+        uint256 availableHigh,
+        uint256 availableLow,
+        uint256 requiredHigh,
+        uint256 requiredLow
+    );
     error LevelLimitReached();
+    error XPOverflow();
 
     event IdentityMinted(address indexed recipient, uint256 indexed tokenId, uint32 initialLevel);
+    // Legacy event's totalExperience field is the low limb; use ExperienceGranted512 for full XP.
     event ExperienceGranted(uint256 indexed tokenId, uint256 amount, uint256 totalExperience);
+    event ExperienceGranted512(
+        uint256 indexed tokenId,
+        uint256 amountHigh,
+        uint256 amountLow,
+        uint256 totalHigh,
+        uint256 totalLow
+    );
+    // Legacy event's nextLevelXP field is the low limb; use LevelAdvanced512 for the full threshold.
     event LevelAdvanced(uint256 indexed tokenId, uint32 previousLevel, uint32 newLevel, uint256 nextLevelXP);
+    event LevelAdvanced512(
+        uint256 indexed tokenId,
+        uint32 previousLevel,
+        uint32 newLevel,
+        uint256 nextLevelHigh,
+        uint256 nextLevelLow
+    );
     event TransformationUnlocked(uint256 indexed tokenId, uint32 level, uint32 transformationNumber);
     event TraitMilestoneReached(uint256 indexed tokenId, uint32 milestoneLevel);
     event TraitDefined(uint256 indexed traitId, bytes32 indexed traitType, bytes32 indexed slot, uint32 requiredLevel);
@@ -98,32 +125,95 @@ contract LIPIdentityEngine is ERC721URIStorage, Ownable2Step {
         emit IdentityMinted(recipient, tokenId, INITIAL_LEVEL);
     }
 
-    /// @notice Authorized game/backend operator grants XP; XP is not directly purchasable here.
+    /// @notice Authorized game/backend operator grants up to 256 bits of XP.
     function grantExperience(uint256 tokenId, uint256 amount) external onlyOwner {
-        ownerOf(tokenId);
         if (amount == 0) revert InvalidAmount();
-        experienceOf[tokenId] += amount;
-        emit ExperienceGranted(tokenId, amount, experienceOf[tokenId]);
+        _grantExperience(tokenId, 0, amount);
     }
 
-    /// @notice Holder spends the current XP threshold to advance exactly one level.
-    ///         The next threshold doubles, matching the current LIP progression rule.
+    /// @notice Grants a full 512-bit XP amount as (high limb, low limb).
+    /// @dev This preserves exact threshold doubling beyond the uint256 boundary.
+    function grantExperience512(uint256 tokenId, uint256 amountHigh, uint256 amountLow)
+        external
+        onlyOwner
+    {
+        if (amountHigh == 0 && amountLow == 0) revert InvalidAmount();
+        _grantExperience(tokenId, amountHigh, amountLow);
+    }
+
+    function _grantExperience(uint256 tokenId, uint256 amountHigh, uint256 amountLow) internal {
+        ownerOf(tokenId);
+        (uint256 totalHigh, uint256 totalLow) = _add512(
+            experienceHighOf[tokenId],
+            experienceOf[tokenId],
+            amountHigh,
+            amountLow
+        );
+        experienceHighOf[tokenId] = totalHigh;
+        experienceOf[tokenId] = totalLow;
+
+        emit ExperienceGranted(tokenId, amountLow, totalLow);
+        emit ExperienceGranted512(tokenId, amountHigh, amountLow, totalHigh, totalLow);
+    }
+
+    /// @notice Returns complete XP and next-level threshold as high/low 256-bit limbs.
+    function getXPState(uint256 tokenId)
+        external
+        view
+        returns (
+            uint256 experienceHigh,
+            uint256 experienceLow,
+            uint256 requiredHigh,
+            uint256 requiredLow
+        )
+    {
+        ownerOf(tokenId);
+        return (
+            experienceHighOf[tokenId],
+            experienceOf[tokenId],
+            xpRequiredHighForNextLevel[tokenId],
+            xpRequiredForNextLevel[tokenId]
+        );
+    }
+
+    /// @notice Holder spends the current 512-bit XP threshold to advance exactly one level.
+    ///         The next threshold doubles exactly, including across the uint256 boundary.
     function levelUp(uint256 tokenId) external {
         if (ownerOf(tokenId) != msg.sender) revert InvalidToken();
         uint32 previous = levelOf[tokenId];
         if (previous == type(uint32).max) revert LevelLimitReached();
 
-        uint256 required = xpRequiredForNextLevel[tokenId];
-        uint256 available = experienceOf[tokenId];
-        if (available < required) revert InsufficientExperience(available, required);
+        uint256 requiredHigh = xpRequiredHighForNextLevel[tokenId];
+        uint256 requiredLow = xpRequiredForNextLevel[tokenId];
+        uint256 availableHigh = experienceHighOf[tokenId];
+        uint256 availableLow = experienceOf[tokenId];
 
-        experienceOf[tokenId] = available - required;
+        if (
+            availableHigh < requiredHigh
+                || (availableHigh == requiredHigh && availableLow < requiredLow)
+        ) {
+            if (requiredHigh == 0) {
+                revert InsufficientExperience(availableLow, requiredLow);
+            }
+            revert InsufficientExperience512(
+                availableHigh, availableLow, requiredHigh, requiredLow
+            );
+        }
+
+        (uint256 remainingHigh, uint256 remainingLow) =
+            _subtract512(availableHigh, availableLow, requiredHigh, requiredLow);
+        (uint256 nextRequiredHigh, uint256 nextRequiredLow) =
+            _double512(requiredHigh, requiredLow);
+
         uint32 updated = previous + 1;
+        experienceHighOf[tokenId] = remainingHigh;
+        experienceOf[tokenId] = remainingLow;
         levelOf[tokenId] = updated;
-        uint256 nextRequired = required * 2;
-        xpRequiredForNextLevel[tokenId] = nextRequired;
+        xpRequiredHighForNextLevel[tokenId] = nextRequiredHigh;
+        xpRequiredForNextLevel[tokenId] = nextRequiredLow;
 
-        emit LevelAdvanced(tokenId, previous, updated, nextRequired);
+        emit LevelAdvanced(tokenId, previous, updated, nextRequiredLow);
+        emit LevelAdvanced512(tokenId, previous, updated, nextRequiredHigh, nextRequiredLow);
 
         if (previous < TRANSFORMATION_LEVEL && updated >= TRANSFORMATION_LEVEL) {
             isTransformed[tokenId] = true;
@@ -133,6 +223,48 @@ contract LIPIdentityEngine is ERC721URIStorage, Ownable2Step {
 
         if (updated % TRAIT_MILESTONE_INTERVAL == 0) {
             emit TraitMilestoneReached(tokenId, updated);
+        }
+    }
+
+    function _add512(uint256 highA, uint256 lowA, uint256 highB, uint256 lowB)
+        internal
+        pure
+        returns (uint256 high, uint256 low)
+    {
+        unchecked {
+            low = lowA + lowB;
+            uint256 carry = low < lowA ? 1 : 0;
+
+            high = highA + highB;
+            if (high < highA) revert XPOverflow();
+
+            uint256 highBeforeCarry = high;
+            high += carry;
+            if (high < highBeforeCarry) revert XPOverflow();
+        }
+    }
+
+    function _subtract512(uint256 highA, uint256 lowA, uint256 highB, uint256 lowB)
+        internal
+        pure
+        returns (uint256 high, uint256 low)
+    {
+        unchecked {
+            uint256 borrow = lowA < lowB ? 1 : 0;
+            low = lowA - lowB;
+            high = highA - highB - borrow;
+        }
+    }
+
+    function _double512(uint256 highValue, uint256 lowValue)
+        internal
+        pure
+        returns (uint256 high, uint256 low)
+    {
+        if (highValue >> 255 != 0) revert XPOverflow();
+        unchecked {
+            high = (highValue << 1) | (lowValue >> 255);
+            low = lowValue << 1;
         }
     }
 
