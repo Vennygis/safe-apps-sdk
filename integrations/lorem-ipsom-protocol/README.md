@@ -11,13 +11,19 @@ See [contracts](./contracts) for the Foundry project and `LIPIdentityEngine.sol`
 - ERC-721 identity tokens; mint starts at level 5.
 - XP is granted by the authorized protocol operator.
 - The holder spends the current XP threshold to gain one level.
-- The next XP threshold doubles after each level-up.
+- The next XP threshold doubles exactly after each level-up.
+- XP and thresholds use two uint256 limbs (512-bit unsigned values), preserving the exact doubling curve through level 500.
+- `grantExperience(uint256)` remains available for 256-bit grants; `grantExperience512(uint256 high, uint256 low)` supports full-width grants.
+- `getXPState(tokenId)` returns complete XP and threshold values as high/low limbs. For ABI compatibility, the legacy `experienceOf` and `xpRequiredForNextLevel` getters expose only the low limb; consumers requiring the complete value must use `getXPState`.
+- Legacy `ExperienceGranted` and `LevelAdvanced` events retain their original signatures and carry low-limb values. New `ExperienceGranted512` and `LevelAdvanced512` events expose both limbs.
 - Level 100 unlocks the transformation state and emits a transformation event.
-- Every 500th level emits a trait milestone event.
+- Every 500th level emits a trait milestone event; level 500 is reachable with the exact 512-bit curve.
 - Traits are extensible definitions with type, slot, value, metadata URI, rarity tier, and minimum level.
 - A holder equips one trait per slot, subject to its level requirement.
 - Abilities are extensible definitions with metadata, minimum level, enabled status, and cooldown.
 - Ability activation is recorded on-chain and cooldown-enforced. Actual game effects/rendering remain in the trusted game client/backend and should be verified separately.
+
+The 512-bit arithmetic reverts with `XPOverflow` if an addition or next-threshold doubling exceeds the representable 512-bit domain. The requested level-500 milestone is within that domain.
 
 ### Existing product rules kept outside the contract
 
@@ -37,11 +43,13 @@ These should be implemented as separately reviewed sale, subscription, referral,
 Run from this directory:
 
 ```bash
-forge install foundry-rs/forge-std --no-commit
-forge install OpenZeppelin/openzeppelin-contracts --no-commit
-forge build
+forge install foundry-rs/forge-std@v1.9.6 --no-commit
+forge install OpenZeppelin/openzeppelin-contracts@v5.0.2 --no-commit
+forge build --sizes
 forge test -vvv
 ```
+
+The `LIP Foundry Tests` GitHub Actions workflow runs the same build and test commands for changes to this package.
 
 ## Safe App integration boundary
 
